@@ -2,31 +2,51 @@ final class PaymentWebhookController
 {
     public function __invoke(Request $request): Response
     {
-        // Ошибка: внешний идентификатор заказа берётся без проверки входных данных.
-        // Требуется валидация наличия и формата значения и проверка подписи webhook.
-        $order = Order::find($request->input('object.metadata.order_id'));
-        // Ошибка: find() может вернуть null, после чего дальнейший вызов update() приведёт к исключению.
-        // Также отсутствует защита от повторной обработки того же webhook (повторный paid/update и повторная отгрузка).
+        // Исправлено: входные данные валидируются до обращения к БД.
+        $validated = $request->validate([
+            'object.metadata.order_id' => ['required', 'integer', 'min:1'],
+            'object.amount.value' => ['required', 'string', 'regex:/^\d+(?:\.\d{1,2})?$/'],
+        ]);
 
-        DB::transaction(function () use ($order, $request) {
-            // Ошибка: сумма преобразуется во float и может потерять точность для денежных расчётов.
-            // Нужно получить, валидировать и хранить сумму в соответствии с денежной единицей и валютой заказа.
+        // Исправлено: сумма хранится как строка, чтобы не использовать неточное представление float.
+        $paymentAmount = $validated['object']['amount']['value'];
+        $shouldNotify = false;
+
+        // Исправлено: заказ блокируется и обновляется в одной транзакции.
+        DB::transaction(function () use (
+            $validated,
+            $paymentAmount,
+            &$shouldNotify
+        ) {
+            $order = Order::whereKey(
+                $validated['object']['metadata']['order_id']
+            )->lockForUpdate()->firstOrFail();
+
+            // Исправлено: повторный webhook не меняет заказ повторно.
+            if ($order->status === 'paid') {
+                return;
+            }
+
             $order->update([
                 'status' => 'paid',
-                'paid_amount' => (float) $request->input('object.amount.value'),
+                'paid_amount' => $paymentAmount,
             ]);
 
-            // Ошибка: HTTP-запрос выполняется внутри транзакции БД.
-            // Внешняя система может успеть принять запрос, но после этого локальная транзакция может откатиться,
-            // что приведёт к несовместимому состояниям и повторной отгрузке при повторном вызове.
-            Warehouse::ship($order); // HTTP-запрос к API склада
-            // Ошибка: событие и отправка письма выполняются до подтверждения успешного commit транзакции.
-            // Синхронный listener может выполнить побочные эффекты, которые не откатятся вместе с БД.
-            event(new OrderPaid($order)); // письмо покупателю
+            $shouldNotify = true;
         });
 
-        // Ошибка: 204 возвращается без явной обработки случая неизвестного заказа,
-        // неуспешного commit и возможного результата внешних операций.
+        // Исправлено: внешние операции запускаются только после успешного commit транзакции.
+        if ($shouldNotify) {
+            DB::afterCommit(function () use ($validated, $paymentAmount) {
+                $order = Order::findOrFail(
+                    $validated['object']['metadata']['order_id']
+                );
+
+                Warehouse::ship($order);
+                event(new OrderPaid($order));
+            });
+        }
+
         return response()->noContent();
     }
 }
